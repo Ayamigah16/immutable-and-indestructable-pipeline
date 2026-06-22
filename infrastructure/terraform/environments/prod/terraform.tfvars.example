@@ -1,0 +1,21 @@
+# Copy this file to terraform.tfvars and fill in your values.
+# terraform.tfvars is git-ignored to prevent secret leakage.
+
+primary_region = "us-east-1"
+dr_region      = "us-west-2"
+environment    = "prod"
+
+# Your GitHub repo in "owner/name" format
+github_repo = "Ayamigah16/immutable-and-indestructable-pipeline"
+
+# Database credentials — in production use AWS Secrets Manager
+db_name     = "fincorp"
+db_username = "fincorp_admin"
+db_password = "CHANGE_ME_USE_SECRETS_MANAGER"
+
+# VPC and subnets — replace with your actual resource IDs
+primary_vpc_id     = "vpc-0123456789abcdef0"
+primary_subnet_ids = ["subnet-0abc123", "subnet-0def456"]
+
+# CIDRs allowed to connect to RDS (e.g. application tier subnets)
+allowed_cidr_blocks = ["10.0.1.0/24", "10.0.2.0/24"]
