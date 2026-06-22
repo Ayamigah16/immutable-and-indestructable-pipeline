@@ -1,0 +1,233 @@
+##############################################################################
+# FinCorp — Disaster Recovery Test Workflow
+#
+# Automates the DR drill:
+#   1. dr-simulate — deletes the primary RDS (simulate region failure)
+#   2. dr-recover  — restores from the DR vault in us-west-2
+#   3. dr-verify   — validates the restored DB is reachable
+#   4. dr-report   — posts RTO metrics as a workflow summary
+#
+# IMPORTANT: This workflow targets the REAL database. Only trigger manually
+# via workflow_dispatch during an authorised DR exercise window.
+##############################################################################
+
+name: "02 · Disaster Recovery — Simulate & Recover"
+
+on:
+  workflow_dispatch:
+    inputs:
+      primary_db_instance:
+        description: "Primary RDS instance identifier (us-east-1)"
+        required: true
+        default: "fincorp-primary"
+      dr_db_target:
+        description: "Restored DB identifier in us-west-2"
+        required: true
+        default: "fincorp-primary-restored"
+      dr_subnet_group:
+        description: "DB subnet group name in us-west-2"
+        required: true
+      dr_security_group:
+        description: "Security group ID in us-west-2 for restored DB"
+        required: true
+      confirm_drill:
+        description: "Type 'CONFIRM' to authorise the DR drill"
+        required: true
+
+env:
+  PRIMARY_REGION: us-east-1
+  DR_REGION: us-west-2
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ##############################################################################
+  # Safety check — refuse to run without explicit confirmation
+  ##############################################################################
+  safety-check:
+    name: Safety Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate confirmation
+        run: |
+          if [[ "${{ github.event.inputs.confirm_drill }}" != "CONFIRM" ]]; then
+            echo "ERROR: You must type 'CONFIRM' in the confirm_drill input to proceed."
+            echo "       This workflow deletes the production database."
+            exit 1
+          fi
+          echo "Confirmation received. Proceeding with DR drill."
+
+      - name: Log drill initiation
+        run: |
+          echo "## DR Drill Initiated" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered by | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Run ID | ${{ github.run_id }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Primary DB | ${{ github.event.inputs.primary_db_instance }} (${PRIMARY_REGION}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| DR Target | ${{ github.event.inputs.dr_db_target }} (${DR_REGION}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Start Time | $(date -u) |" >> $GITHUB_STEP_SUMMARY
+
+  ##############################################################################
+  # Phase 1 — Simulate region failure
+  ##############################################################################
+  dr-simulate:
+    name: "Phase 1 — Simulate Region Failure"
+    runs-on: ubuntu-latest
+    needs: safety-check
+    outputs:
+      simulation_start: ${{ steps.timer.outputs.start }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CICD_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Record start time
+        id: timer
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Simulate region failure — delete primary RDS
+        run: |
+          chmod +x scripts/simulate-region-failure.sh
+          ./scripts/simulate-region-failure.sh \
+            --db-instance "${{ github.event.inputs.primary_db_instance }}" \
+            --region "$PRIMARY_REGION" \
+            --confirm
+
+      - name: Upload drill log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr-drill-log
+          path: "dr-drill-*.log"
+          retention-days: 90
+
+  ##############################################################################
+  # Phase 2 — Restore in DR region
+  ##############################################################################
+  dr-recover:
+    name: "Phase 2 — Restore in us-west-2"
+    runs-on: ubuntu-latest
+    needs: dr-simulate
+    outputs:
+      recovery_end: ${{ steps.timer.outputs.end }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC) — DR region
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CICD_ROLE_ARN }}
+          aws-region: ${{ env.DR_REGION }}
+
+      - name: Restore database from DR vault
+        run: |
+          chmod +x scripts/dr-recovery.sh
+          ./scripts/dr-recovery.sh \
+            --dr-region "$DR_REGION" \
+            --vault-name "${{ secrets.DR_VAULT_NAME }}" \
+            --target-db "${{ github.event.inputs.dr_db_target }}" \
+            --subnet-group "${{ github.event.inputs.dr_subnet_group }}" \
+            --security-group "${{ github.event.inputs.dr_security_group }}"
+
+      - name: Record recovery end time
+        id: timer
+        run: echo "end=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload recovery log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr-recovery-log
+          path: "dr-recovery-*.log"
+          retention-days: 90
+
+  ##############################################################################
+  # Phase 3 — Verify restored database
+  ##############################################################################
+  dr-verify:
+    name: "Phase 3 — Verify Restored Database"
+    runs-on: ubuntu-latest
+    needs: dr-recover
+
+    steps:
+      - name: Configure AWS credentials (OIDC) — DR region
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CICD_ROLE_ARN }}
+          aws-region: ${{ env.DR_REGION }}
+
+      - name: Verify RDS instance is available
+        run: |
+          TARGET_DB="${{ github.event.inputs.dr_db_target }}"
+
+          STATUS=$(aws rds describe-db-instances \
+            --db-instance-identifier "$TARGET_DB" \
+            --region "$DR_REGION" \
+            --query "DBInstances[0].DBInstanceStatus" \
+            --output text)
+
+          ENDPOINT=$(aws rds describe-db-instances \
+            --db-instance-identifier "$TARGET_DB" \
+            --region "$DR_REGION" \
+            --query "DBInstances[0].Endpoint.Address" \
+            --output text)
+
+          echo "Restored DB Status  : $STATUS"
+          echo "Restored DB Endpoint: $ENDPOINT"
+
+          if [[ "$STATUS" != "available" ]]; then
+            echo "ERROR: Restored DB status is '$STATUS', expected 'available'."
+            exit 1
+          fi
+
+          echo "VERIFICATION PASSED: Restored database is available at $ENDPOINT"
+
+  ##############################################################################
+  # Phase 4 — Report RTO metrics
+  ##############################################################################
+  dr-report:
+    name: "Phase 4 — RTO Report"
+    runs-on: ubuntu-latest
+    needs: [dr-simulate, dr-recover, dr-verify]
+    if: always()
+
+    steps:
+      - name: Calculate RTO
+        run: |
+          START="${{ needs.dr-simulate.outputs.simulation_start }}"
+          END="${{ needs.dr-recover.outputs.recovery_end }}"
+          DURATION=$(( END - START ))
+          MINUTES=$(( DURATION / 60 ))
+          SECONDS=$(( DURATION % 60 ))
+
+          RTO_MET="NO"
+          if [[ $MINUTES -lt 30 || ($MINUTES -eq 30 && $SECONDS -eq 0) ]]; then
+            RTO_MET="YES"
+          fi
+
+          echo "## DR Drill Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Drill Date | $(date -u +%Y-%m-%d) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered By | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Primary DB Deleted | ${{ github.event.inputs.primary_db_instance }} (us-east-1) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Restored DB | ${{ github.event.inputs.dr_db_target }} (us-west-2) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Total Duration | ${MINUTES}m ${SECONDS}s |" >> $GITHUB_STEP_SUMMARY
+          echo "| RTO Target | 30 minutes |" >> $GITHUB_STEP_SUMMARY
+          echo "| **RTO Met** | **${RTO_MET}** |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> Drill run: [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" >> $GITHUB_STEP_SUMMARY
+
+          echo "RTO: ${MINUTES}m ${SECONDS}s | Target: 30m | Met: ${RTO_MET}"
